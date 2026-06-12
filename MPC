@@ -1,0 +1,359 @@
+function [sys,x0,str,ts]=MPC_chadong_4(t,x,u,flag)
+% 输入：18路 
+% 输出：2路 (M1, M2)
+switch flag
+    case 0
+        [sys,x0,str,ts]=mdlInitializeSizes;
+    case 1
+        sys=mdlDerivatives(t,x,u);
+    case 3
+        sys=mdlOutputs(t,x,u);
+    case 2
+        sys=mdlUpdate(t,x,u);
+    case 9
+        sys=mdlTerminate(t,x,u);
+    otherwise
+        error(['Unhandled flag = ',num2str(flag)]);
+end
+end % <--- 闭合主函数
+
+% ============================== 1. 初始化 ==============================
+function [sys,x0,str,ts]=mdlInitializeSizes
+sizes = simsizes;
+sizes.NumContStates = 0;
+sizes.NumDiscStates = 0;
+sizes.NumOutputs = 2;
+sizes.NumInputs = 18; 
+sizes.DirFeedthrough = 1;
+sizes.NumSampleTimes = 1;
+sys = simsizes(sizes);
+x0 = [];
+str = [];
+ts = [0.01 0];
+end
+
+% ============================== 2. 导数 ==============================
+function sys=mdlDerivatives(t,~,u)
+sys = [];
+end
+
+% ============================== 3. 输出计算 ==============================
+function sys=mdlOutputs(t,~,u)
+% --- 1. 读取输入 ---
+beta1_ref = u(1);   omega1_ref = u(2);
+beta2_ref = u(3);   omega2_ref = u(4);
+beta1_act = u(5);   omega1_act = u(6);
+beta2_act = u(7);   omega2_act = u(8);
+vx1 = u(9);         vx2 = u(10);
+delta = u(11);      LTR = u(12);
+phi1_act = u(13);   dphi1_act = u(14);
+phi2_act = u(15);   dphi2_act = u(16);
+
+% 液体摆模型状态输入
+th_act  = u(17);    
+dth_act = u(18);
+
+if abs(vx1) < 0.1, vx1 = 0.1; end
+if abs(vx2) < 0.1, vx2 = 0.1; end
+
+% --- 2. MPC参数与记忆变量 ---
+persistent Np Nc q_vec_base R R_abs M1_max M2_max dU1_max dU2_max 
+persistent initialized options lb ub
+persistent last_t M1_prev M2_prev last_M1 last_M2
+
+if t == 0 
+    initialized = [];
+end
+
+if isempty(initialized)
+    Np = 30; Nc = 10;
+    
+    % q_vec_base: 基础状态偏差的惩罚权重 (维度扩展为10，最后两个为th和dth)
+    
+    q_vec_base = [20, 15, 50, 10, 18, 10, 50, 10, 10, 5]; 
+    
+    % R: 控制增量的惩罚权重
+    R = diag([6e-7, 2e-7]);%双移线 6e-7 2e-7
+                           %单移线 6e-7 2e-7
+                           %阶跃2e-7
+    
+    % R_abs: 绝对控制量的惩罚权重
+    R_abs = diag([1e-9,1e-10]);%双移线 1e-9 1e-10
+    
+    M1_max = 50000;%60000
+    M2_max = 50000;
+    
+    % 控制增量限制
+    dU1_max = 2000;
+    dU2_max = 2000;
+    
+    
+    lb = repmat([-dU1_max; -dU2_max], Nc, 1);
+    ub = repmat([ dU1_max; dU2_max], Nc, 1);
+    options = optimoptions('quadprog','Display','off','Algorithm','interior-point-convex');
+    
+    last_t = -1;
+    M1_prev = 0; M2_prev = 0;
+    last_M1 = 0; last_M2 = 0;
+    initialized = 1;
+end
+
+if t > last_t
+    M1_prev = last_M1;
+    M2_prev = last_M2;
+    last_t = t;
+end
+
+% --- 3. 计算离散模型  ---
+[A_d, B_d] = get_Discrete_Model_Force(vx1, vx2, delta);
+
+% --- 4. 构造当前状态与参考量 ---
+x_k = zeros(10, 1);
+x_k(1) = beta1_act; x_k(2) = omega1_act;
+x_k(3) = phi1_act;  x_k(4) = dphi1_act;
+x_k(5) = beta2_act; x_k(6) = omega2_act;
+x_k(7) = phi2_act;  x_k(8) = dphi2_act;
+x_k(9) = th_act;    x_k(10)= dth_act;
+
+x_ref_vec = zeros(10, 1);
+x_ref_vec(1) = beta1_ref; x_ref_vec(2) = omega1_ref;
+x_ref_vec(5) = beta2_ref; x_ref_vec(6) = omega2_ref;
+
+x_ref_pred = repmat(x_ref_vec, Np, 1);
+
+u_prev = [M1_prev; M2_prev];
+
+% --- 4.5 基于 LTR 的动态 Q 矩阵软约束 ---
+LTR_danger = abs(LTR);
+q_vec_dynamic = q_vec_base;
+
+if LTR_danger > 0.7
+    penalty_factor = 1 + 1.5* ((LTR_danger - 0.7) / 0.15); 
+    
+    q_vec_dynamic(3) = q_vec_dynamic(3) * penalty_factor; % 牵引车侧倾
+    q_vec_dynamic(4) = q_vec_dynamic(4) * penalty_factor; 
+    q_vec_dynamic(7) = q_vec_dynamic(7) * penalty_factor; % 半挂车侧倾
+    q_vec_dynamic(8) = q_vec_dynamic(8) * penalty_factor; 
+    
+    % 在危险工况下，也可适当放大对液体摆角的惩罚，抑制内部晃动
+    q_vec_dynamic(9) = q_vec_dynamic(9) * penalty_factor;
+    q_vec_dynamic(10) = q_vec_dynamic(10) * penalty_factor;
+end
+
+Q = diag(q_vec_dynamic); 
+
+cur_M1_max = M1_max ;
+cur_M2_max = M2_max ;
+
+% --- 5.5 干预逻辑 ---
+err_omega1 = abs(omega1_act - omega1_ref);
+err_beta1  = abs(beta1_act - beta1_ref);
+deadband_omega = 0.01;  
+deadband_beta  = 0.01; 
+
+is_intervention_needed = (LTR_danger > 0.7) || (err_omega1 > deadband_omega) || (err_beta1 > deadband_beta);
+
+if ~is_intervention_needed
+    dU1 = -0.2 * M1_prev; 
+    dU2 = -0.2 * M2_prev;
+    if abs(M1_prev) < 50, dU1 = -M1_prev; end
+    if abs(M2_prev) < 50, dU2 = -M2_prev; end
+else
+    [H, f, A_cons, b_cons] = build_QP_Matrix_Inc(A_d, B_d, Q, R, R_abs, Np, Nc, x_k, u_prev, x_ref_pred, cur_M1_max, cur_M2_max);
+    
+    try
+        dU_opt = quadprog(H, f, A_cons, b_cons, [], [], lb, ub, [], options);
+        if isempty(dU_opt)
+            if M1_prev > cur_M1_max, dU1 = max(-dU1_max, cur_M1_max - M1_prev);
+            elseif M1_prev < -cur_M1_max, dU1 = min(dU1_max, -cur_M1_max - M1_prev);
+            else, dU1 = 0; 
+            end
+            
+            if M2_prev > cur_M2_max, dU2 = max(-dU2_max, cur_M2_max - M2_prev);
+            elseif M2_prev < -cur_M2_max, dU2 = min(dU2_max, -cur_M2_max - M2_prev);
+            else, dU2 = 0; 
+            end
+        else
+            dU1 = dU_opt(1); dU2 = dU_opt(2);
+        end
+    catch
+        if M1_prev > cur_M1_max, dU1 = max(-dU1_max, cur_M1_max - M1_prev);
+        elseif M1_prev < -cur_M1_max, dU1 = min(dU1_max, -cur_M1_max - M1_prev);
+        else, dU1 = 0; 
+        end
+        if M2_prev > cur_M2_max, dU2 = max(-dU2_max, cur_M2_max - M2_prev);
+        elseif M2_prev < -cur_M2_max, dU2 = min(dU2_max, -cur_M2_max - M2_prev);
+        else, dU2 = 0; 
+        end
+    end
+end
+
+% --- 8. 更新实际输出 ---
+M1_out = M1_prev + dU1;
+M2_out = M2_prev + dU2;
+M1_out = max(min(M1_out, cur_M1_max), -cur_M1_max);
+M2_out = max(min(M2_out, cur_M2_max), -cur_M2_max);
+last_M1 = M1_out; last_M2 = M2_out;
+sys = [M1_out; M2_out];
+end
+
+% ============================== 4. 状态更新 ==============================
+function sys=mdlUpdate(t,x,u)
+sys = [];
+end
+
+% ============================== 5. 终止 ==============================
+function sys=mdlTerminate(t,x,u)
+sys = [];
+end
+
+% ============================== 辅助函数 ==============================
+function [Ad, Bd] = get_Discrete_Model_Force(vx1, vx2, ~)
+    % --- 液体摆模型与车辆模型参数 ---
+    x_param = [10890, 1.5, 0.13, 0.97, 0.13];
+    TotMass = 14462;
+    m1_pend = x_param(1);
+    m0 = TotMass - m1_pend;
+    h0 = x_param(2) + 0.77;
+    hp = x_param(3) + 0.77;
+    lp = x_param(4);
+    coeff = x_param(5);
+    mp = m1_pend;
+    g = 9.806;
+
+    L1 = (5+6.27)/2; L2 = (10.15+11.5)/2;       
+    a = 1.385; b = L1-a; c = 5.635-a; e = 5.5; d = L2-e; 
+    hm1s = 1.02; hm2s = 1.00; hhitch = 1.1;
+    hroll1 = 0.2314; hroll2 = 0.9630;           
+    h1 = hm1s-hroll1; h2 = hm2s-hroll2; hc1 = hhitch-hroll1; hc2 = hhitch-hroll2;
+    
+    m1s = 6310; m1 = m1s+570+785*2;             
+    m2s = 20387; m2 = m2s+665*2;
+    
+    I1xx = 6879; I1xz = 130; I1zz = 19665;         
+    I2xx = 9960; I2xz = 0; I2zz = 331380;
+    
+    p0 = -1e4*[37, 82, 80]*1;
+    k1 = p0(1); k2 = p0(2); k3 = p0(3);             
+    
+    kr1 = 18.7e5; kr2 = 9.14e5; k12 = 68.3e5;       
+    c1 = 64.4e3; c2 = 197.7e3;                   
+    
+    % --- 基础 8 自由度矩阵 ---
+    m14 = -m1s*h1*c - I1xz;
+    m21 = m1*vx1*hc1 - m1s*h1*vx1;
+    m24 = I1xx + 2*m1s*h1^2 - m1s*h1*hc1;
+    m55 = m2*vx2*hc2 - m2s*h2*vx2;
+    m58 = I2xx + 2*m2s*h2^2 - m2s*h2*hc2;
+    
+    M_base=[m1*vx1*c, I1zz, 0,   m14,     0,        0,   0,     0;
+            m21,    -I1xz, 0,   m24,     0,        0,   0,     0;
+           m1*vx1,      0, 0, -m1s*h1, m2*vx2,     0,   0, -m2s*h2;
+             0,         0, 0,     0,  m2*vx2*e, -I2zz,  0, I2xz-m2s*h2*e;
+             0,         0, 0,     0,    m55,    -I2xz,  0,    m58;
+             1,    -c/vx1, 0, -hc1/vx1,  -1,   -e/vx2,  0, hc2/vx2;
+             0,         0, 1,     0,     0,        0,   0,     0;
+             0,         0, 0,     0,     0,        0,   1,     0   ];
+         
+    a11 = (c+a)*k1 + (c-b)*k2;
+    a12 = a*(c+a)*k1/vx1 - b*(c-b)*k2/vx1 - m1*vx1*c;
+    a22 = (a*k1-b*k2)*hc1/vx1 + (m1s*h1-m1*hc1)*vx1;
+    a23 = m1s*g*h1 - kr1 -k12;
+    a32 = (a*k1-b*k2)/vx1 - m1*vx1;
+    a36 = -d*k3/vx2 - m2*vx2;
+    a46 = -d*(e+d)*k3/vx2 - m2*vx2*e;
+    a56 = (m2s*h2-m2*hc2)*vx2 - d*k3*hc2/vx2;
+    a57 = m2s*g*h2 - kr2 -k12;
+    
+    Acm0_base=[ a11,    a12,    0,   0,       0,   0,  0,    0;
+           (k1+k2)*hc1, a22,  a23, -c1,       0,   0, k12,   0;
+             k1+k2,     a32,    0,   0,      k3,  a36, 0,    0;
+                0,       0,     0,   0, (e+d)*k3, a46, 0,    0;
+                0,       0,    k12,  0,   k3*hc2, a56, a57, -c2;
+                0,      -1,     0,   0,       0,   1,  0,    0;
+                0,       0,     0,   1,       0,   0,  0,    0;
+                0,       0,     0,   0,       0,   0,  0,    1   ];
+            
+    % --- 扩充 10 维液体耦合附加矩阵 ---
+    M_ = zeros(10);
+    M_(9,9) = 1;
+    M_(10,:) = [0, 0, 0, 0, vx2/lp, 0, 0, -hp/lp, 0, 1]; 
+    Fycoeff = 1; Mxcoeff = -1;
+    M_(3,:) = [0, 0, 0, 0, -(mp+m0)*vx2, 0, 0, (m0+h0+mp*hp), 0, -mp*lp] * Fycoeff;
+    M_(4,:) = M_(3,:) * e;
+    M_(5,:) = M_(3,:) * hc2 + [0, 0, 0, 0, -(m0*h0+mp*hp)*vx2, 0, 0, (m0+h0^2+mp*hp^2), 0, -mp*lp*hp] * Mxcoeff;
+    
+    A_ = zeros(10);
+    A_(9,10) = 1;
+    A_(10,:) = [0, 0, 0, 0, 0, -vx2/lp, -vx2/lp, 0, -g/lp, -coeff];
+    A_(3,:) = [0, 0, 0, 0, 0, (mp+m0)*vx2, 0, 0, 0, 0] * Fycoeff;
+    A_(4,:) = A_(3,:) * e;
+    A_(5,:) = A_(3,:) * hc2 + [0, 0, 0, 0, 0, (m0*h0+mp*hp)*vx2, (m0*h0+mp*hp)*g, 0, -mp*lp*g, 0] * Mxcoeff;
+    
+    % --- 整合矩阵 ---
+    M_10 = [M_base, zeros(8,2); zeros(2,10)] + M_;
+    A_10 = [Acm0_base, zeros(8,2); zeros(2,10)] + A_;
+    
+    % --- 定义控制力矩矩阵 B_force ---
+    % 注意：MPC 求解的是附加力矩 M1 和 M2，它们分别直接作用于牵引车横摆和半挂车横摆方程
+    B_force = zeros(10, 2);
+    B_force(1, 1) = 1; % 原系统状态中，第1行为牵引车横摆方程
+    B_force(4, 2) = 1; % 第4行为半挂车横摆方程
+    
+    % --- 坐标变换 (从 vy 到 beta) ---
+    Trans = diag([vx1, 1, 1, 1, vx2, 1, 1, 1, 1, 1]);
+    Ac_cont = Trans * (M_10 \ A_10) / Trans;
+    Bc_cont = Trans * (M_10 \ B_force);
+    
+    % --- 离散化 ---
+    Ts = 0.01;
+    MAT = [Ac_cont, Bc_cont; zeros(2, 10+2)] * Ts;
+    EXP_MAT = expm(MAT);
+    Ad = EXP_MAT(1:10, 1:10); 
+    Bd = EXP_MAT(1:10, 11:12);
+end
+
+% QP构建函数，适应10维状态量
+function [H, f, A_cons, b_cons] = build_QP_Matrix_Inc(Ad, Bd, Q, R, R_abs, Np, Nc, x_k, u_prev, x_ref_pred, cur_M1_max, cur_M2_max)
+    nx = size(Ad, 1); % 此处 nx 自动适应为 10
+    nu = size(Bd, 2);
+    
+    A_tilde = [Ad, Bd; zeros(nu, nx), eye(nu)];
+    B_tilde = [Bd; eye(nu)];
+    C_q = [eye(nx), zeros(nx, nu)];
+    
+    nx_tilde = nx + nu;
+    Phi = zeros(Np*nx, nx_tilde);
+    Gamma = zeros(Np*nx, Nc*nu);
+    
+    temp_A = eye(nx_tilde);
+    for i = 1:Np
+        temp_A = temp_A * A_tilde;
+        Phi((i-1)*nx+1:i*nx, :) = C_q * temp_A;
+        for j = 1:Nc
+            if i >= j
+                G_val = C_q * (A_tilde^(i-j)) * B_tilde;
+                Gamma((i-1)*nx+1:i*nx, (j-1)*nu+1:j*nu) = G_val;
+            end
+        end
+    end
+    
+    L = tril(ones(Nc));
+    L_blk = kron(L, eye(nu));
+    U_prev_vec = repmat(u_prev, Nc, 1);
+    
+    Q_bar = kron(eye(Np), Q);
+    R_bar = kron(eye(Nc), R);
+    R_abs_bar = kron(eye(Nc), R_abs);
+    
+    H = 2 * (Gamma' * Q_bar * Gamma + R_bar + L_blk' * R_abs_bar * L_blk);
+    H = (H + H') / 2;
+    
+    x_tilde = [x_k; u_prev];
+    E = Phi * x_tilde - x_ref_pred(:);
+    f = 2 * Gamma' * Q_bar * E + 2 * L_blk' * R_abs_bar * U_prev_vec;
+    
+    U_max_vec = repmat([cur_M1_max; cur_M2_max], Nc, 1);
+    A_cons = [L_blk; -L_blk];
+    b_cons = [U_max_vec - U_prev_vec; U_max_vec + U_prev_vec];
+end
