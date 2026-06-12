@@ -1,0 +1,308 @@
+function [Fx_cmd, qp_exitflag, yaw_margin_tractor, yaw_margin_trailer, epsilon_phi] = QP_3(M_req_tractor, M_req_trailer, Fz_6W, mu, Fx_last, r_tractor, r_trailer, phi)
+ 
+    % 输出：6轮目标制动力 Fx_cmd
+    %
+    % 输入：
+    % M_req_tractor : 牵引车期望附加横摆力矩
+    % M_req_trailer : 挂车期望附加横摆力矩
+    % Fz_6W         : 6轮法向载荷
+    % mu            : 路面附着系数，可为标量或6维向量
+    % Fx_last       : 上一时刻6轮制动力
+    % r_tractor     : 牵引车横摆率，rad/s
+    % r_trailer     : 挂车横摆率，rad/s
+    % phi           : 铰接角，rad，定义为 psi_trailer - psi_tractor
+    %
+    
+    coder.extrinsic('quadprog');
+    coder.extrinsic('optimoptions');
+    
+    Fx_cmd = zeros(6, 1); 
+    Fz_col = Fz_6W(:);
+    Fx_last_col = Fx_last(:);
+    qp_exitflag = 0;
+    yaw_margin_tractor = 0;
+    yaw_margin_trailer = 0;
+    epsilon_phi = 0;
+
+    %% 0. mu 兼容处理
+    if isscalar(mu)
+        mu_col = mu * ones(6,1);
+    else
+        mu_col = mu(:);
+    end
+    
+    %% 1. 参数
+    T1 = 2.03; 
+    T2 = 1.863; 
+    T3 = 1.863;
+
+    Fx_max_F = 20000; 
+    Fx_max_M = 40000; 
+    Fx_max_R = 40000;
+
+    Fx_max_array = [Fx_max_F; Fx_max_F; Fx_max_M; Fx_max_M; Fx_max_R; Fx_max_R];
+
+     k_safety = 0.9;%DLC0.85_0.3 slc_0.85  S_0.85/0.3
+     % k_safety = 0.75;%slc_0.3
+
+ 
+    % 横摆率安全约束相关参数
+    Iz_tractor = 19665;              % 牵引车等效横摆转动惯量
+    Iz_trailer = 331380;             % 挂车等效横摆转动惯量
+
+    r_tractor_max = 12 *pi / 180;    % 牵引车横摆率上限，rad/s   
+    r_trailer_max = 12 *pi / 180;    % 挂车横摆率上限，rad/s     
+  
+    alpha_r_tractor = 10;            % 牵引车横摆率约束收敛系数
+    alpha_r_trailer = 10;            % 挂车横摆率约束收敛系数
+
+    % ==================================================
+    % 铰接角CBF软约束相关参数，需要根据车型标定
+    % ==================================================
+    phi_max = 6* pi / 180;            % 铰接角安全上限，rad   
+
+    lambda_phi = 10;                  % 铰接角CBF收敛带宽   
+    k0_phi = lambda_phi^2;            % 二阶CBF参数
+    k1_phi = 2 * lambda_phi;          % 二阶CBF参数
+
+    rho_phi_slack = 1e8;              % 铰接角松弛变量惩罚权重  
+
+    % 铰接角归一化到 [-pi, pi]，避免角度跳变
+    phi = atan2(sin(phi), cos(phi));
+
+    %% 2. 效能矩阵 B
+    % B(1,:) * Fx = 牵引车附加横摆力矩
+    % B(2,:) * Fx = 挂车附加横摆力矩
+    B = [ -T1/2,  T1/2, -T2/2,  T2/2,     0,     0 ;
+              0,     0,     0,     0, -T3/2,  T3/2 ];
+          
+    %% 3. 核心权重：多轴协同
+    % --------------------------
+    % 3.1 优先权重
+    % --------------------------
+    Score_single_F = 42.69;   
+    Score_single_M = 54.5;   
+    Score_single_R = 82.06;   
+    
+    Penalty_F = 1 / Score_single_F;
+    Penalty_M = 1 / Score_single_M;
+    Penalty_R = 1 / Score_single_R;
+    
+    W_R_single = diag([Penalty_F, Penalty_F, Penalty_M, Penalty_M, Penalty_R, Penalty_R]); 
+    
+    % --------------------------
+    % 3.2 协同权重
+    % --------------------------
+    Score_multi_all = 75.62;  
+    Score_multi_MR  = 72.15;
+    Score_multi_FM  = 64.08;
+    Score_multi_FR  = 60.67;
+    
+    Penalty_multi_vec = 1 ./ [Score_multi_all; Score_multi_MR; Score_multi_FM; Score_multi_FR];
+    
+    P_matrix = [
+        1 1 1 1 1 1;
+        0 0 1 1 1 1;
+        1 1 1 1 0 0;
+        1 1 0 0 1 1
+    ];
+    
+    W_R_multi = P_matrix' * diag(Penalty_multi_vec) * P_matrix;
+    
+
+    % 3.3 基础权重矩阵 W_R_base
+    k_scale = 1e-2; 
+    W_R_base = k_scale * (W_R_multi + W_R_single);  
+    
+    % 前轮防抱死静态惩罚
+    penalty_front_anti_lock = 0.001; 
+    W_R_base(1,1) = W_R_base(1,1) + penalty_front_anti_lock;
+    W_R_base(2,2) = W_R_base(2,2) + penalty_front_anti_lock;
+
+    %% 3.4 基于实时附着裕度的动态权重校正
+    Fz_safe_denom = mu_col .* max(Fz_col, 0) + 1e-2; 
+    rho = abs(Fx_last_col) ./ Fz_safe_denom; 
+    
+    rho = min(rho, 3.0); 
+    
+    gamma_factor = 0.5; 
+    dynamic_multiplier = exp(gamma_factor .* rho);
+    dynamic_multiplier = min(dynamic_multiplier, 100); 
+    
+    D_dyn = diag(sqrt(dynamic_multiplier));
+    W_R_dynamic = D_dyn * W_R_base * D_dyn;
+    
+    %% 4. 原6维目标函数
+    W_T = diag([1.0, 1.0]);
+    M_req = [M_req_tractor; M_req_trailer]; 
+    
+    H = 2 * (B' * W_T * B + W_R_dynamic);
+    H = (H + H') / 2; 
+
+    f = -2 * B' * W_T * M_req;
+   
+    %% 5. 上下界约束
+    LB = zeros(6,1);
+    UB = zeros(6,1);
+
+    for i = 1:6
+        Fz_safe = max(0, Fz_col(i)); 
+        mu_safe = max(0, mu_col(i));
+        UB(i) = min(Fx_max_array(i), mu_safe * Fz_safe * k_safety);
+    end
+
+    % warm start 投影，避免 Fx_last 超出当前附着边界
+    Fx_last_proj = min(max(Fx_last_col, LB), UB);
+
+    %% 6. 横摆率安全约束
+    % 近似：
+    % r_dot_tractor = B(1,:) * Fx / Iz_tractor
+    % r_dot_trailer = B(2,:) * Fx / Iz_trailer
+    %
+    % 定义安全函数：
+    % h = r_max^2 - r^2
+    %
+    % 一阶CBF条件：
+    % h_dot + alpha*h >= 0
+    %
+    % 推导后得到：
+    % 2*r*A_r*Fx <= alpha*(r_max^2 - r^2)
+    % -------------------------------------------------------
+
+    A_r_tractor = B(1,:) / Iz_tractor;
+    A_r_trailer = B(2,:) / Iz_trailer;
+
+    h_r_tractor = r_tractor_max^2 - r_tractor^2;
+    h_r_trailer = r_trailer_max^2 - r_trailer^2;
+
+    Aineq_yaw = zeros(2,6);
+    bineq_yaw = zeros(2,1);
+
+    % 牵引车横摆率约束
+    Aineq_yaw(1,:) = 2 * r_tractor * A_r_tractor;
+    bineq_yaw(1)   = alpha_r_tractor * h_r_tractor;
+
+    % 挂车横摆率约束
+    Aineq_yaw(2,:) = 2 * r_trailer * A_r_trailer;
+    bineq_yaw(2)   = alpha_r_trailer * h_r_trailer;
+
+    %% 7. 铰接角高阶CBF软约束
+     % -------------------------------------------------------
+    % 定义：
+    % phi     = psi_trailer - psi_tractor
+    % phi_dot = r_trailer - r_tractor
+    %
+    % 约束目标：
+    % -phi_max <= phi <= phi_max
+    %
+        % 上边界：
+    % h_phi_up = phi_max - phi >= 0
+    %
+    % 下边界：
+    % h_phi_low = phi_max + phi >= 0
+    %
+    % 二阶CBF：
+    % h_ddot + k1_phi*h_dot + k0_phi*h >= 0
+    %
+    % phi_ddot = A_phi * Fx
+    %
+    % 得到：
+    % A_phi*Fx <= k0_phi*(phi_max - phi) - k1_phi*phi_dot
+    %
+    % -A_phi*Fx <= k0_phi*(phi_max + phi) + k1_phi*phi_dot
+    %
+    % 软约束：
+    % Aineq_phi*Fx - epsilon_phi <= bineq_phi
+    % epsilon_phi >= 0
+    % -------------------------------------------------------
+    
+    phi_dot = r_trailer - r_tractor;
+    
+    A_phi = B(2,:) / Iz_trailer - B(1,:) / Iz_tractor;
+    
+    h_phi_up  = phi_max - phi;
+    h_phi_low = phi_max + phi;
+    
+    Aineq_phi = zeros(2,6);
+    bineq_phi = zeros(2,1);
+    
+    % 上边界 phi <= phi_max
+    Aineq_phi(1,:) = A_phi;
+    bineq_phi(1)   = k0_phi * h_phi_up - k1_phi * phi_dot;
+    
+    % 下边界 phi >= -phi_max
+    Aineq_phi(2,:) = -A_phi;
+    bineq_phi(2)   = k0_phi * h_phi_low + k1_phi * phi_dot;
+    %% 8. 扩展QP变量：z = [Fx; epsilon_phi]
+    % 原始目标：
+    % 0.5*Fx'*H*Fx + f'*Fx
+    %
+    % 扩展后：
+    % 0.5*z'*H_ext*z + f_ext'*z
+    %
+    % 其中额外加入 rho_phi_slack * epsilon_phi^2
+    % 因为quadprog使用 0.5*z'*H*z，所以 H_ext(7,7)=2*rho_phi_slack
+
+    H_ext = zeros(7,7);
+    H_ext(1:6,1:6) = H;
+    H_ext(7,7) = 2 * rho_phi_slack;
+    H_ext = (H_ext + H_ext') / 2;
+
+    f_ext = zeros(7,1);
+    f_ext(1:6) = f;
+
+    % 上下界扩展
+    LB_ext = [LB; 0];       % epsilon_phi >= 0
+    UB_ext = [UB; inf];     % epsilon_phi 无上界
+
+    % 横摆率硬约束扩展到7维，第7列为0
+    Aineq_yaw_ext = [Aineq_yaw, zeros(size(Aineq_yaw,1),1)];
+    bineq_yaw_ext = bineq_yaw;
+
+    % 铰接角软约束：
+    % Aineq_phi*Fx - epsilon_phi <= bineq_phi
+    Aineq_phi_ext = [Aineq_phi, -ones(2,1)];
+    bineq_phi_ext = bineq_phi;
+
+    % 总不等式约束
+    Aineq_ext = [Aineq_yaw_ext; Aineq_phi_ext];
+    bineq_ext = [bineq_yaw_ext; bineq_phi_ext];
+
+    % warm start
+    % 为了让初值尽量满足铰接角软约束
+    viol_phi = Aineq_phi * Fx_last_proj - bineq_phi;
+    epsilon_phi_x0 = max(0, max(viol_phi));
+    z_last = [Fx_last_proj; epsilon_phi_x0];
+
+    %% 9. 求解
+    z_temp = zeros(7,1);
+    exitflag_temp = 0;  
+
+    options = optimoptions('quadprog', ...
+                           'Display', 'off', ...
+                           'Algorithm', 'active-set');
+
+    [z_temp, ~, exitflag_temp] = quadprog(H_ext, f_ext, ...
+                                          Aineq_ext, bineq_ext, ...
+                                          [], [], ...
+                                          LB_ext, UB_ext, ...
+                                          z_last, options);
+    
+   %% 10. 降级
+qp_exitflag = exitflag_temp;
+
+if exitflag_temp > 0
+    Fx_opt = double(z_temp(1:6));
+    epsilon_phi = double(z_temp(7));
+else
+    Fx_opt = Fx_last_proj; 
+    epsilon_phi = -1;
+end
+
+Fx_cmd = min(max(Fx_opt, LB), UB);
+
+% 横摆率CBF约束裕度
+% margin >= 0 表示满足约束
+yaw_margin_tractor = bineq_yaw(1) - Aineq_yaw(1,:) * Fx_cmd;
+yaw_margin_trailer = bineq_yaw(2) - Aineq_yaw(2,:) * Fx_cmd;
+
